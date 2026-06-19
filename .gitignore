@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+uploads/
+models_cache/
+*.pyc
+.env
+transcript.md
+transcript_clean.md
+review.md
+transcripts/
+logs/
