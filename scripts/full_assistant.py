@@ -23,11 +23,12 @@ from doubao_asr_client import (
     BASE_DIR,
     DoubaoASRClient,
     TextDeltaTracker,
+    extract_latest_utterance,
     extract_text,
     load_config,
 )
 from interview_review import generate_review
-from rag_engine import RAGEngine
+from rag_engine import RAGEngine, build_resume_overview
 from transcript_utils import (
     clean_asr_text,
     is_noise_text,
@@ -35,8 +36,7 @@ from transcript_utils import (
     read_clean_latest_session,
     read_clean_transcript,
 )
-
-from difflib import SequenceMatcher
+from voice_pipeline import QuestionFragmentBuffer, QuestionTurnQueue, normalize_question_key
 
 LOG_DIR = BASE_DIR / "logs"
 FULL_PID = LOG_DIR / "full_assistant.pid"
@@ -77,35 +77,8 @@ class PerfLogger:
 perf_logger = PerfLogger()
 
 def extract_backend_profile(text: str) -> str:
-    # 1. 首先对整篇简历进行行去重
-    seen = set()
-    unique_lines = []
-    for line in text.splitlines():
-        cleaned = line.strip()
-        if not cleaned:
-            unique_lines.append("")
-            continue
-        # 如果是重复行则直接忽略
-        if cleaned not in seen:
-            seen.add(cleaned)
-            unique_lines.append(line)
-    text = "\n".join(unique_lines)
-    
-    # 2. 划定与硬核后端/AI开发相关的核心片段关键词
-    keywords = ["数之赢", "数据开发", "智聘", "行为识别", "专业技能", "编程", "数据库", "算法"]
-    
-    # 3. 按多换行切分段落块，只保留与上述后端技术关键字有密切关联的段落块
-    blocks = text.split("\n\n")
-    relevant_blocks = []
-    for block in blocks:
-        block_cleaned = block.lower()
-        if any(kw in block_cleaned for kw in keywords):
-            # 过滤掉非后端开发的相关段落块
-            if "机器视觉" in block_cleaned or "新生杯" in block_cleaned or "徐工" in block_cleaned:
-                continue
-            relevant_blocks.append(block.strip())
-            
-    return "\n\n".join(relevant_blocks)
+    """Build a compact, balanced fallback without preferring one employer."""
+    return build_resume_overview(text)
 
 FONT_FAMILY = "Microsoft YaHei UI"
 COLORS = {
@@ -348,6 +321,8 @@ class FullAssistantApp:
         self.last_hint_at = 0.0
         self.hint_running = False
         self.llm_request_version = 0
+        self.question_turns = QuestionTurnQueue()
+        self.question_fragments = QuestionFragmentBuffer()
         # 新增 RAG 引擎和相似问题缓存
         self.rag_engine = RAGEngine()
         self.question_cache = {}
@@ -365,7 +340,7 @@ class FullAssistantApp:
         else:
             self.llm_client = None
 
-        # 预先缓存提取过的去重后端核心简历内容，避免每次生成请求重新执行正则提取
+        # 缓存一份均衡简历兜底；正常请求优先使用与当前问题动态检索出的片段。
         self.cached_resume_context = "无。"
         raw_resume = self.rag_engine.data["resume"].get("raw_text", "").strip()
         if raw_resume:
@@ -831,50 +806,75 @@ class FullAssistantApp:
             tracker = TextDeltaTracker()
             current_sentence = ""
             last_recv_time = time.perf_counter()
+            last_final_norm = ""
+            last_final_time = 0.0
+            server_managed_finalization = False
+
+            def emit_final(text: str, now: float) -> None:
+                nonlocal current_sentence, last_final_norm, last_final_time
+                cleaned = clean_asr_text(text)
+                normalized = normalize_question_key(cleaned)
+                current_sentence = ""
+                if not normalized:
+                    return
+                if normalized == last_final_norm and now - last_final_time < 3.0:
+                    return
+                self.asr_ui_queue.put({
+                    "type": "asr_final",
+                    "text": cleaned,
+                    "time": now,
+                })
+                last_final_norm = normalized
+                last_final_time = now
             
             while self.asr_active:
                 try:
                     response = await asyncio.wait_for(client.receive_once(websocket), timeout=0.1)
                 except asyncio.TimeoutError:
-                    # 超过 0.6 秒没说话，VAD 强行断句
                     now = time.perf_counter()
-                    if current_sentence and (now - last_recv_time >= 0.6):
-                        self.asr_ui_queue.put({
-                            "type": "asr_final",
-                            "text": current_sentence,
-                            "time": now
-                        })
-                        current_sentence = ""
+                    idle_seconds = config.end_window_ms / 1000
+                    fallback_seconds = max(5.0, idle_seconds * 2.5)
+                    if current_sentence and not server_managed_finalization and now - last_recv_time >= idle_seconds:
+                        emit_final(current_sentence, now)
+                    elif current_sentence and now - last_recv_time >= fallback_seconds:
+                        emit_final(current_sentence, now)
                     continue
                 except Exception as e:
                     break
 
                 payload = response.get("payload_msg")
-                full_text = extract_text(payload) if payload else ""
-                
                 stt_receive_time = time.perf_counter()
-                delta = tracker.update(full_text)
-                
-                if delta:
-                    stt_elapsed = (stt_receive_time - last_recv_time) * 1000
+                utterance = extract_latest_utterance(payload) if payload else None
+
+                if utterance:
+                    server_managed_finalization = True
+                    latest_text, is_definite = utterance
+                    current_sentence = latest_text
                     last_recv_time = stt_receive_time
-                    current_sentence = join_chinese_fragments(current_sentence, delta)
-                    
                     self.asr_ui_queue.put({
                         "type": "asr_partial",
-                        "delta": delta,
+                        "delta": latest_text,
                         "current_sentence": current_sentence,
-                        "time": stt_receive_time
+                        "time": stt_receive_time,
                     })
-                    
-                    # 遇到句末符号强行断句
-                    if re.search(r"[。！？!?？]$", current_sentence) or len(current_sentence) >= 60:
-                        self.asr_ui_queue.put({
-                            "type": "asr_final",
-                            "text": current_sentence,
-                            "time": stt_receive_time
-                        })
-                        current_sentence = ""
+                    if is_definite or len(current_sentence) >= 80:
+                        emit_final(current_sentence, stt_receive_time)
+                    continue
+
+                full_text = extract_text(payload) if payload else ""
+                delta = tracker.update(full_text)
+                if not delta:
+                    continue
+                last_recv_time = stt_receive_time
+                current_sentence = join_chinese_fragments(current_sentence, delta)
+                self.asr_ui_queue.put({
+                    "type": "asr_partial",
+                    "delta": delta,
+                    "current_sentence": current_sentence,
+                    "time": stt_receive_time,
+                })
+                if len(current_sentence) >= 80:
+                    emit_final(current_sentence, stt_receive_time)
 
         receiver_task = asyncio.create_task(internal_receive_loop())
 
@@ -981,92 +981,126 @@ class FullAssistantApp:
         if len(text) < 4:
             return False
             
-        # 1. 优先提取疑问语气特征
-        from interview_hint import QUESTION_CUE_RE
+        # 1. 优先提取强疑问语气特征（核心疑问词，防“项目/实习/缓存/数据库/线程”等名词误伤）
         has_question_mark = bool(re.search(r"[?？]", text))
-        has_question_cue = bool(QUESTION_CUE_RE.search(text))
+        has_question_cue = bool(re.search(
+            r"(什么|怎么|为什么|吗|呢|能否|能不能|是否|怎么看|介绍下|介绍一下|说一下|讲一下|区别|原理|难点|如何)", 
+            text
+        ))
         
-        # 核心修正：如果检测到任何疑问句特征，它必定是提问，绝对不能作为回答被拦截屏蔽！
+        # 如果检测到核心疑问特征，必定是提问，绝不作为回答拦截
         if has_question_mark or has_question_cue:
             return False
             
-        # 2. 检查面试者陈述的典型句式前缀
+        # 2. 核心代词智能启发：如果包含“我”、“我们”或“我的”，且绝无疑问特征，极大可能是候选人自己在作答
+        if ("我" in text or "我们" in text) and not (has_question_mark or has_question_cue):
+            return True
+            
+        # 3. 检查面试者陈述的典型句式前缀
         candidate_markers = [
             r"^我(来|先|简单)?(介绍|说|讲|回答)一下",
             r"^我(是负责|做过|使用|在|负责|主要负责|参与)",
             r"^(我的|我们|我们团队)项目",
             r"^我(觉得|认为|看法是)",
-            r"^(结合|根据)我(的项目|经历|看法)"
+            r"^(结合|根据)我(的项目|经历|看法)",
+            r"^我想(补充|说明|介绍)的是"
         ]
         for pattern in candidate_markers:
             if re.search(pattern, text, re.IGNORECASE):
                 return True
                 
-        # 3. 统计文本中“我”的出现频次（不带疑问词）
+        # 4. 统计文本中“我”的出现频次（不带疑问词）
         me_count = text.count("I") + text.count("我") + text.count("我们")
         if me_count >= 2:
             return True
             
-        # 如果长度较长（比如 > 25字）且完全没有疑问词，也判定为陈述性回答
-        if len(text) > 25:
+        # 5. 如果长度较长（比如 > 80字）且完全没有疑问词，也判定为陈述性回答
+        if len(text) > 80:
             return True
             
         return False
 
-    def handle_asr_final(self, text: str) -> None:
-        """ASR 成句之后的处理"""
-        # 性能追踪：开始会话打点
-        perf_logger.start_session()
-        
+    def handle_asr_final(self, text: str) -> str | None:
+        """Merge short VAD segments and commit as soon as the question is complete."""
         text = clean_asr_text(text)
         if not text or is_noise_text(text):
-            return
+            return None
 
-        # 写入 transcript.md 归档 (异步非阻塞)
-        now_str = datetime.now().strftime("%H:%M:%S")
-        write_file_async(self.transcript_path, f"- {now_str} {text}\n")
-            
-        self.committed_sentences.append(text)
-        
-        # 拼接最近 1-2 句有效句子作为当前讨论的话题/问题，解决 ASR 自动断句切碎提问的问题
-        recent_sentences = self.committed_sentences[-2:]
-        combined_text = " ".join(recent_sentences)
-        
-        # 废除 ASR final 确定句的防抖延迟，做到 0ms 立刻触发，时延压降至极限
+        completed = self.question_fragments.add(text)
         if self.debounce_timer_id is not None:
             self.root.after_cancel(self.debounce_timer_id)
             self.debounce_timer_id = None
+
+        if completed:
+            self._commit_asr_utterance(completed)
+            return completed
+
+        self.debounce_timer_id = self.root.after(1800, self._flush_question_fragments)
+        return None
+
+    def _commit_asr_utterance(self, text: str) -> None:
+        perf_logger.start_session()
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        write_file_async(self.transcript_path, f"- {now_str} {text}\n")
+        self.committed_sentences.append(text)
+        
+        # 重新启用候选人回答过滤，防止面试者自己说话刷新提示卡
+        if self.is_candidate_answer(text):
+            self.log_hint_event(f"Ignore candidate utterance for hint trigger: {text}")
+            return
             
-        self.trigger_ai_hint(combined_text)
+        self.trigger_ai_hint(text)
+
+    def _flush_question_fragments(self) -> None:
+        self.debounce_timer_id = None
+        completed = self.question_fragments.flush()
+        if not completed:
+            return
+        self._commit_asr_utterance(completed)
+
+        if self.current_partial_bubble:
+            sender = "候选人" if self.is_candidate_answer(completed) else "面试官"
+            self.current_partial_bubble.finalize(
+                sender,
+                datetime.now().strftime("%H:%M:%S"),
+                completed,
+            )
+            self.current_partial_bubble = None
 
     def trigger_ai_hint(self, question: str) -> None:
-        """大模型生成入口，支持强抢占打断"""
+        """Queue complete questions so a new turn cannot overwrite the active one."""
         if self.pause_hint_var.get():
             self._set_hint_status("已暂停", "idle")
             return
-            
-        # 递增版本号，无论当前是否在运行，都直接抢占打断
+
+        added = self.question_turns.submit(question)
+        if not added:
+            return
+        if self.hint_running:
+            self._set_hint_status(f"排队中 {len(self.question_turns.pending)}", "loading")
+            self.log_hint_event(f"queued question: {question}")
+            return
+        self._start_next_question()
+
+    def _start_next_question(self) -> None:
+        question = self.question_turns.start_next()
+        if not question:
+            return
+
         self.llm_request_version += 1
         current_version = self.llm_request_version
-        
         self.hint_running = True
-        
+
         # 立即在队列中发送 llm_captured，实现 UI 0ms 秒级体感响应
         perf_logger.mark("captured_sent", "提示卡进入Captured状态(已发送llm_captured)")
         self.hint_queue.put({"type": "llm_captured", "version": current_version})
-        
-        # 1. 相似问题缓存匹配
-        best_match = None
-        best_score = 0.0
-        for q_cached in self.question_cache.keys():
-            score = SequenceMatcher(None, question, q_cached).ratio()
-            if score > best_score:
-                best_score = score
-                best_match = q_cached
-                
-        if best_score > 0.82 and best_match:
+
+        # 只复用完全相同的问题，避免相似但不同的追问拿到旧答案。
+        cache_key = normalize_question_key(question)
+        cached_text = self.question_cache.get(cache_key)
+        if cached_text:
             # 缓存命中，模拟流式吐字
-            cached_text = self.question_cache[best_match]
             self.log_performance("RAG", "RAG检索耗时: 0.00ms (缓存命中)")
             self.log_performance("LLM_First", "首字返回耗时: 0.00ms (缓存命中)")
             self.log_performance("LLM_Full", "完整回答耗时: 0.00ms (缓存命中)")
@@ -1084,7 +1118,7 @@ class FullAssistantApp:
             threading.Thread(target=push_cached_stream, args=(current_version,), daemon=True).start()
             return
 
-        # 2. 将 RAG 与大模型生成统一扔入后台线程执行，彻底卸载主线程压力
+        # 将 RAG 与大模型生成统一扔入后台线程执行，彻底卸载主线程压力
         self.log_hint_event(f"trigger LLM for question: {question} (version {current_version})")
         threading.Thread(
             target=self._call_llm_stream_with_rag,
@@ -1105,8 +1139,17 @@ class FullAssistantApp:
         if version != self.llm_request_version:
             return
             
-        # 直接使用预先缓存好的简历后端核心提取，极大精简 Prompt 长度并压降 CPU 延迟
-        resume_context = self.cached_resume_context
+        retrieved_resume = []
+        seen_resume = set()
+        for chunk in rag_res["resume"]:
+            normalized = re.sub(r"\s+", "", chunk).lower()
+            if normalized and normalized not in seen_resume:
+                seen_resume.add(normalized)
+                retrieved_resume.append(chunk.strip())
+        relevant_resume = "\n\n".join(f"- {chunk[:500]}" for chunk in retrieved_resume)
+        resume_context = f"【简历总览】\n{self.cached_resume_context}"
+        if relevant_resume:
+            resume_context += f"\n\n【当前问题相关片段】\n{relevant_resume}"
         jd_context = "\n".join(f"- {c[:100]}" for c in rag_res["jd"]) if rag_res["jd"] else "无。"
         company_context = "\n".join(f"- {c[:100]}" for c in rag_res["company"]) if rag_res["company"] else "无。"
         
@@ -1135,12 +1178,14 @@ class FullAssistantApp:
         system_prompt = (
             "你是一个专业的面试辅助AI。你必须结合用户提供的【简历】、【JD】、【公司】资料，针对面试对话生成提示卡。\n"
             "【生成规则】\n"
-            "1. 绝不虚构求职者未去过的公司或未做过的项目背景，但在求职者真实经历（如简历中提到的多级缓存策略、索引优化、并发场景毫秒级响应、Python/C#开发等）的基础上，"
-            "允许且强烈鼓励进行合理的技术发散与扩散（例如引入高并发场景下的 Redis 穿透/击穿优化、缓存一致性实现、线程同步锁等专业细节），展示更深厚的技术栈储备。\n"
-            "2. 绝对禁止堆砌无意义的空泛套话，只输出直接可见的纯文本，不要带有任何 Markdown 块标记。\n\n"
+            "1. 绝不虚构求职者未去过的公司或未做过的项目。必须按当前问题选择最相关的真实经历，不能固定套用某一家公司的经历；多项都相关时按相关性说明。\n"
+            "2. 可以在真实经历基础上补充合理技术细节，但要明确区分已做过的内容与可采用的方案。\n"
+            "3. 绝对禁止堆砌无意义的空泛套话，只输出直接可见的纯文本，不要带有任何 Markdown 块标记。\n"
+            "4. 严格区分【实习经历】（如：在徐工、南京数之赢等公司的实习岗位）与【项目经历】（如：渔船作业行为识别系统、智聘AI系统等独立的科研或个人研发项目）。绝对禁止将独立的项目经历张冠李戴挂靠到实习公司下（例如：禁止说在南京数之赢实习期间做渔船作业系统，除非简历中有此明确挂靠关系）。两者必须完全隔离、分类清晰表述。\n"
+            "5. 绝对禁止将某个实习公司（如南京数之赢）的专属技术职责（如多级缓存、索引优化等数据开发职责）张冠李戴挂靠到另一个实习公司（如徐工产品服务/业务支持）名下。必须根据简历总览中的精确对应关系描述，各公司职责各司其职，切忌混淆不同公司的实习内容。\n\n"
             "请严格按照以下格式直接输出：\n\n"
             "【可以直接说的回答】\n(100 - 180 字左右，自然口语化，展现技术实力，直接照着说)\n\n"
-            "【我的相关经历】\n(紧密结合简历中的相关实习或技能如“数之赢数据开发实习中的多级缓存与索引优化”进行提炼，作适当的技术方案拓展)\n\n"
+            "【我的相关经历】\n(按实习经历或项目经历分类清晰展示，如“【项目经历】xxx系统，担任核心开发...”或“【实习经历】xxx公司 - 数据开发实习生”。绝不把独立项目说成是实习项目！不相关时说明可迁移能力)\n\n"
             "【放到这家公司怎么用】\n(说明这段技术理解或经历如何迁移到进入该公司后的具体业务和技术栈如 Java/Spring Cloud/SaaS 等)\n\n"
             "【更完整的回答思路】\n问题本身 → 自身经历 → 公司应用 (简要串联)\n\n"
             "【可能追问】\n1. (追问1)\n2. (追问2)\n\n"
@@ -1164,7 +1209,8 @@ class FullAssistantApp:
                     {"role": "user", "content": prompt}
                 ],
                 stream=True,
-                temperature=0.2
+                temperature=0.2,
+                max_tokens=700,
             )
 
             
@@ -1213,6 +1259,8 @@ class FullAssistantApp:
                 msg_type = msg.get("type")
                 if msg_type == "asr_partial":
                     current = msg.get("current_sentence", "")
+                    if self.question_fragments.pending:
+                        current = join_chinese_fragments(self.question_fragments.pending, current)
                     
                     if self.current_partial_bubble is None:
                         now_str = datetime.now().strftime("%H:%M:%S")
@@ -1235,28 +1283,31 @@ class FullAssistantApp:
                 elif msg_type == "asr_final":
                     final_text = msg.get("text", "")
                     now_str = datetime.now().strftime("%H:%M:%S")
-                    
-                    # 区分身份打标（不丢弃过滤任何问题和回答）
-                    sender = "候选人"
-                    if not self.is_candidate_answer(final_text):
-                        sender = "面试官"
-                        
+                    completed_text = self.handle_asr_final(final_text)
+                    display_text = completed_text or self.question_fragments.pending or final_text
+                    sender = "候选人" if self.is_candidate_answer(display_text) else "面试官"
+
                     if self.current_partial_bubble:
-                        self.current_partial_bubble.finalize(sender, now_str, final_text)
-                        self.current_partial_bubble = None
+                        if completed_text:
+                            self.current_partial_bubble.finalize(sender, now_str, display_text)
+                            self.current_partial_bubble = None
+                        else:
+                            self.current_partial_bubble.update_text(display_text)
                     else:
                         bubble = ChatMessageBubble(
                             self.transcript_scroll,
-                            sender=sender,
+                            sender=sender if completed_text else "正在转录...",
                             time_str=now_str,
-                            text=final_text
+                            text=display_text,
+                            is_partial=not bool(completed_text),
                         )
                         bubble.pack(fill="x", anchor="w", padx=10, pady=4)
                         self.chat_bubbles.append(bubble)
-                        
+                        if not completed_text:
+                            self.current_partial_bubble = bubble
+
                     self.transcript_scroll._parent_canvas.yview_moveto(1.0)
-                    self.handle_asr_final(final_text)
-                    
+
                     elapsed_final = (time.perf_counter() - msg.get("time", 0.0)) * 1000
                     self.log_performance("STT", f"语音识别耗时: {elapsed_final:.2f}ms")
                 elif msg_type == "status":
@@ -1303,12 +1354,16 @@ class FullAssistantApp:
                     
                     q = msg.get("question", "")
                     if q:
-                        self.question_cache[q] = self.llm_stream_buffer
+                        self.question_cache[normalize_question_key(q)] = self.llm_stream_buffer
+                    self.question_turns.finish_active()
                     self.update_status_time_display()
+                    self.root.after(10, self._start_next_question)
                 elif msg_type == "llm_error":
                     self.hint_running = False
                     self._set_hint_status("LLM 错误", "idle")
                     self.render_textbox(f"LLM 错误: {msg.get('error')}")
+                    self.question_turns.finish_active()
+                    self.root.after(10, self._start_next_question)
         except queue.Empty:
             pass
 
@@ -1555,6 +1610,14 @@ class FullAssistantApp:
         )
         self.last_transcript = ""
         self.committed_sentences = []
+        self.llm_request_version += 1
+        self.hint_running = False
+        self.question_turns.clear()
+        self.question_fragments.clear()
+        if self.debounce_timer_id is not None:
+            self.root.after_cancel(self.debounce_timer_id)
+            self.debounce_timer_id = None
+        self.llm_stream_buffer = ""
         
         # 清空聊天气泡流窗口和卡片内容
         for widget in self.transcript_scroll.winfo_children():

@@ -14,14 +14,17 @@
 * **多头同步流式打字**：独创大模型流式切片分发算法，随着 LLM 的吐字，6 个卡片能**独立同步呈现打字机输出效果**，交互动感十足。
 * **日夜间模式无缝切换**：所有配色均采用双色元组自适应，支持一键切换“明亮奶油风”与“暗色普鲁士蓝”，彻底规避融色和白底白字问题。
 
-### ⚡ 零等待大模型推理优化 (首字延迟 TTFT 降至数百毫秒)
+### ⚡ 大模型推理优化
 * **连接池 Keep-Alive 复用**：全局复用单个 OpenAI API 客户端，免除了每次大模型请求重复进行 TCP 握手和 TLS 协商所造成的 600ms+ 建连开销。
 * **连接热身预热 (Warmup)**：软件冷启动后在后台自动发起 1 Token 哑请求，提前打通网络通道，确保**首个真实提问**立刻获得极速响应。
-* **静态简历 RAG 缓存**：在启动或重传时对简历进行一次性行去重与硬核后端特征匹配（`extract_backend_profile`），削减 Prompt 体积 80% 并永久缓存，消除每次提问重复进行 CPU 正则提取的耗时。
+* **均衡简历 RAG**：保留徐工、机器视觉、数之赢、渔船识别与智聘等完整经历总览，再按当前问题动态检索最相关片段，避免固定套用某一家公司的案例。
+* **低延迟模型链路**：默认使用同渠道实测首包更快的 `Qwen/Qwen2.5-14B-Instruct`，并限制提示卡输出长度；模型与地址仍可通过环境变量替换。
 
 ### 🎙 智能语音识别与控制
 * **录音一键 Toggle**：工具栏双键合一，绿底 `开始录音` 点击后一键转换为红底 `停止录音`。解除主线程 ASR Thread 的同步 `join` 阻塞，实现零等待瞬间切换。
-* **标点直通车与防抖**：当 ASR 转录字句包含明确句尾标点（。！？！？）时，判定提问结束并 0ms 立刻触发大模型；无标点断句的默认防抖缩减至 300ms，停顿 0.6 秒立刻触发。
+* **慢速语音成句与二遍识别**：使用优化双向流的 `definite` 二遍结果作为最终成句，默认等待 1.2 秒静音再判停，并继续合并不完整问题片段；判停时间可用 `DOUBAO_END_WINDOW_MS` 调整。
+* **口音与专业词增强**：开启语种/方言检测、语义顺滑与非流式二遍识别，并通过 `DOUBAO_HOTWORDS` 注入岗位、公司和项目中的易错词。
+* **连续问题排队**：完整问题按 FIFO 顺序生成答案，不再把最近两句盲目拼接，也不会用新问题强制覆盖仍在生成的上一问。
 * **全链路性能打点**：构建了毫秒级追踪工具 `PerfLogger`，在状态栏实时显示 **STT 识别、RAG 检索、LLM 首字、LLM 完整、UI 刷新**的全部生命周期耗时，时延白盒化。
 * **一键面试复盘**：会后一键整理去重转录文件，并结合大模型自动生成面试全局深度复盘报告 `review.md`。
 
@@ -51,11 +54,15 @@ DOUBAO_API_KEY=您的火山引擎ASR密钥
 DOUBAO_APP_KEY=
 DOUBAO_ACCESS_KEY=
 DOUBAO_RESOURCE_ID=volc.seedasr.sauc.duration
-DOUBAO_WS_URL=wss://openspeech.bytedance.com/api/v3/sauc/bigmodel
+DOUBAO_WS_URL=wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async
+DOUBAO_ENABLE_SECOND_PASS=true
+DOUBAO_ENABLE_LID=true
+DOUBAO_END_WINDOW_MS=1200
+DOUBAO_HOTWORDS=渔业管理,质量工程师,高并发,项目管理,产品服务
 
-# 2. SiliconFlow 极速大模型配置 (推荐使用硅基流动托管的 DeepSeek-V3 接口，享受百毫秒级极速响应)
+# 2. SiliconFlow 大模型配置（默认选择当前渠道实测首包更快的 Qwen2.5-14B）
 DEEPSEEK_BASE_URL=https://api.siliconflow.cn/v1
-DEEPSEEK_MODEL=deepseek-ai/DeepSeek-V3
+DEEPSEEK_MODEL=Qwen/Qwen2.5-14B-Instruct
 DEEPSEEK_API_KEY=您的硅基流动密钥(sk-...)
 ```
 

@@ -10,12 +10,69 @@ STOP_WORDS = {
     "有", "无", "不", "非", "但", "而", "且", "就", "也", "还", "又", "再", "去", 
     "来", "做", "写", "到", "自", "往", "向", "从", "由", "用", "以", "被", "怎么", 
     "如何", "什么", "为什么", "哪些", "哪个", "哪里", "谁", "几", "多少", "是吗", 
-    "吧", "呢", "啊", "呀", "吗", "的吗", "因为", "所以", "如果", "只要", "只有"
+    "吧", "呢", "啊", "呀", "吗", "的吗", "因为", "所以", "如果", "只要", "只有",
+    "经验", "经历", "介绍", "了解", "请问", "一下", "相关"
 }
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 LIBRARY_FILE = DATA_DIR / "profile_library.json"
+
+PROFILE_OVERVIEW_RE = re.compile(
+    r"(?:20\d{2}|大学|本科|求职意向|公司|徐工|机器视觉|工程师|实习|项目|核心开发者|专业技能|技术选型|产品服务)"
+)
+RESUME_ROLE_RE = re.compile(r"(?:工程师|实习生|核心开发者|产品服务|业务支持)")
+RESUME_ORG_RE = re.compile(r"(?:公司|徐工|大学|项目描述|基于.+系统|智聘)")
+
+
+def build_resume_overview(text: str, max_chars: int = 1200) -> str:
+    """Keep a compact index of all experiences; detailed evidence comes from retrieval."""
+    selected = []
+    seen = set()
+    current_section = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        normalized = re.sub(r"\s+", "", line).lower()
+        if normalized in seen:
+            continue
+            
+        # 智能识别当前的章节大类，给大模型建立清晰的结构边界
+        if any(keyword in line for keyword in ("实习经历", "工作经历", "工作背景", "实习背景")):
+            current_section = "实习经历"
+            selected.append(f"\n【{current_section}】")
+            seen.add(normalized)
+            continue
+        elif any(keyword in line for keyword in ("项目经历", "项目经验", "科研项目", "个人项目")):
+            current_section = "项目经历"
+            selected.append(f"\n【{current_section}】")
+            seen.add(normalized)
+            continue
+        elif any(keyword in line for keyword in ("教育经历", "教育背景")):
+            current_section = "教育经历"
+            selected.append(f"\n【{current_section}】")
+            seen.add(normalized)
+            continue
+        elif any(keyword in line for keyword in ("专业技能", "技能证书", "核心技能")):
+            current_section = "专业技能"
+            selected.append(f"\n【{current_section}】")
+            seen.add(normalized)
+            continue
+            
+        seen.add(normalized)
+        
+        # 给各部分的子项加上前缀以示区分，增强大模型结构感
+        if current_section in ("实习经历", "项目经历"):
+            if re.search(r"20\d{2}", line):
+                # 时间行
+                selected.append(f"  * {line}")
+            else:
+                selected.append(f"    - {line}")
+        else:
+            selected.append(f"  * {line}")
+            
+    return "\n".join(selected).strip()[:max_chars]
 
 class RAGEngine:
     def __init__(self, library_file: Path = LIBRARY_FILE):
@@ -27,12 +84,56 @@ class RAGEngine:
         }
         self.load_library()
 
+    def _clean_historical_resume_duplicates(self) -> None:
+        """对已有的简历进行滑动窗口去重，修复历史因解析 Bug 产生的冗余"""
+        resume_data = self.data.get("resume", {})
+        raw_text = resume_data.get("raw_text", "").strip()
+        if not raw_text:
+            return
+
+        lines = raw_text.splitlines()
+        clean_lines = []
+        recent_window = []  # 记录最近12行非特殊标头/占位行的规范化形式
+        
+        # 常见不需要进行滑窗过滤的标题行或短标识，防止其误杀
+        special_headers = {
+            "", "工作职责：", "工作成就：", "项目描述：", "主要职责与成果：", "技术选型：", "◊",
+            "实习经历", "项目经历", "教育经历", "专业技能", "获奖经历"
+        }
+
+        changed = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped in special_headers:
+                clean_lines.append(line)
+                continue
+            
+            norm = re.sub(r"\s+", "", stripped).lower()
+            
+            # 判断是否在最近 12 行中重复出现
+            if norm in recent_window:
+                changed = True
+                continue
+                
+            clean_lines.append(line)
+            recent_window.append(norm)
+            if len(recent_window) > 12:
+                recent_window.pop(0)
+
+        if changed:
+            new_text = "\n".join(clean_lines)
+            print(f"[RAG] 智能对历史简历数据进行了清洗去重！行数从 {len(lines)} 缩减至 {len(clean_lines)}。")
+            self.data["resume"]["raw_text"] = new_text
+            self.data["resume"]["chunks"] = self.chunk_text(new_text)
+            self.save_library()
+
     def load_library(self) -> None:
         """加载本地存储的资料库 JSON"""
         if self.library_file.exists():
             try:
                 content = self.library_file.read_text(encoding="utf-8")
                 self.data = json.loads(content)
+                self._clean_historical_resume_duplicates()
             except Exception as e:
                 print(f"[RAG] 无法加载资料库: {e}")
                 self.clear_library()
@@ -70,21 +171,30 @@ class RAGEngine:
             raise
 
     def parse_docx(self, file_path: Path) -> str:
-        """解析 DOCX 提取文本（支持段落与所有表格嵌套单元格内容的提取）"""
+        """解析 DOCX 提取文本（支持段落与所有表格嵌套单元格内容的提取，带 ID 去重以防重复读取）"""
         try:
             import docx
             doc = docx.Document(str(file_path))
             
+            seen_p = set()
+            texts = []
+            
             # 1. 提取普通段落
-            texts = [para.text for para in doc.paragraphs if para.text.strip()]
+            for para in doc.paragraphs:
+                p_text = para.text.strip()
+                if p_text:
+                    texts.append(p_text)
+                    seen_p.add(id(para._p))
             
             # 2. 提取表格单元格文本（针对表格排版的中文简历）
             for table in doc.tables:
                 for row in table.rows:
                     for cell in row.cells:
                         for para in cell.paragraphs:
-                            if para.text.strip():
-                                texts.append(para.text.strip())
+                            p_text = para.text.strip()
+                            if p_text and id(para._p) not in seen_p:
+                                texts.append(p_text)
+                                seen_p.add(id(para._p))
                                 
             return "\n".join(texts)
         except ImportError as e:
@@ -171,19 +281,18 @@ class RAGEngine:
         }
 
     def _extract_keywords(self, query: str) -> List[str]:
-        """轻量中文分词：使用正则提取 2-6 字的中文短语，并过滤停用词"""
-        # 匹配中文连续字符
-        words = re.findall(r"[\u4e00-\u9fa5]{2,6}", query)
-        # 英文词汇也提取出来作为辅助
-        en_words = re.findall(r"[a-zA-Z]+", query)
-        all_words = words + en_words
-        
-        keywords = []
-        for word in all_words:
-            word_lower = word.lower()
-            if word_lower not in STOP_WORDS and len(word_lower) >= 2:
-                keywords.append(word_lower)
-        return list(set(keywords))
+        """Extract overlapping Chinese n-grams so near phrases can match resume text."""
+        keywords = set()
+        for phrase in re.findall(r"[\u4e00-\u9fff]+", query):
+            if 2 <= len(phrase) <= 8 and phrase not in STOP_WORDS:
+                keywords.add(phrase)
+            for size in (4, 3, 2):
+                for start in range(0, len(phrase) - size + 1):
+                    word = phrase[start : start + size]
+                    if word not in STOP_WORDS:
+                        keywords.add(word)
+        keywords.update(word.lower() for word in re.findall(r"[a-zA-Z][a-zA-Z0-9+#.\-]*", query))
+        return sorted(keywords, key=len, reverse=True)
 
     def _score_chunk(self, chunk: str, keywords: List[str]) -> float:
         """计算片段与关键词的相关性分数"""
@@ -193,40 +302,82 @@ class RAGEngine:
         score = 0.0
         chunk_lower = chunk.lower()
         for kw in keywords:
-            # 基础命中加分
             count = chunk_lower.count(kw)
             if count > 0:
-                # 命中加分，同时对较短的片段做少量长度惩罚或对多次命中做衰减
-                score += 1.0 + min(count - 1, 2) * 0.2
+                length_weight = max(1.0, len(kw) / 2)
+                score += length_weight * (1.0 + min(count - 1, 2) * 0.2)
         return score
+
+    @staticmethod
+    def _dedupe_chunks(chunks: List[str]) -> List[str]:
+        unique = []
+        seen = set()
+        for chunk in chunks:
+            normalized = re.sub(r"\s+", "", chunk).lower()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            unique.append(chunk)
+        return unique
+
+    @staticmethod
+    def _diverse_fallback(chunks: List[str], top_k: int) -> List[str]:
+        if len(chunks) <= top_k:
+            return chunks
+        if top_k <= 1:
+            return chunks[:1]
+        indexes = [round(index * (len(chunks) - 1) / (top_k - 1)) for index in range(top_k)]
+        return [chunks[index] for index in dict.fromkeys(indexes)]
+
+    @staticmethod
+    def _resume_chunk_with_anchor(chunks: List[str], index: int) -> str:
+        """Attach the nearest employer/role/project heading to a matched detail chunk."""
+        current = chunks[index]
+        if re.search(r"20\d{2}(?:[.\-/年]\d{1,2})?", current) or RESUME_ORG_RE.search(current):
+            return current[:650]
+        anchor_parts = []
+        for previous in range(index - 1, max(-1, index - 7), -1):
+            chunk = chunks[previous]
+            dates = list(re.finditer(r"20\d{2}(?:[.\-/年]\d{1,2})?", chunk))
+            if dates:
+                anchor_parts.append(chunk[dates[-1].start() :])
+                break
+            if RESUME_ROLE_RE.search(chunk):
+                anchor_parts.append(chunk)
+            if RESUME_ORG_RE.search(chunk):
+                anchor_parts.append(chunk)
+                break
+        parts = list(reversed(anchor_parts))
+        parts.append(current)
+        return "\n".join(parts)[:650]
 
     def retrieve(self, category: str, query: str, top_k: int = 3) -> List[str]:
         """基于关键词相似度从特定资料分类中检索 Top K 相关片段"""
         if category not in self.data:
             return []
         
-        chunks = self.data[category]["chunks"]
+        chunks = self._dedupe_chunks(self.data[category]["chunks"])
         if not chunks:
             return []
         
         keywords = self._extract_keywords(query)
         if not keywords:
-            # 如果没有提取出有效关键词，直接返回前 top_k 个片段
-            return chunks[:top_k]
+            return self._diverse_fallback(chunks, top_k)
         
         scored_chunks = []
-        for chunk in chunks:
+        for index, chunk in enumerate(chunks):
             score = self._score_chunk(chunk, keywords)
             if score > 0:
-                scored_chunks.append((chunk, score))
+                scored_chunks.append((index, chunk, score))
         
         # 按分数从高到低排序
-        scored_chunks.sort(key=lambda x: x[1], reverse=True)
+        scored_chunks.sort(key=lambda x: x[2], reverse=True)
         
-        results = [chunk for chunk, score in scored_chunks[:top_k]]
-        # 兜底：如果关键词完全没命中任何片段，则返回最前面的几个片段作为基本参考
+        results = []
+        for index, chunk, _score in scored_chunks[:top_k]:
+            results.append(self._resume_chunk_with_anchor(chunks, index) if category == "resume" else chunk)
         if not results:
-            results = chunks[:top_k]
+            results = self._diverse_fallback(chunks, top_k)
         return results
 
     def retrieve_all(self, query: str) -> Dict[str, List[str]]:

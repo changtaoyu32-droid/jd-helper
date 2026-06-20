@@ -5,6 +5,7 @@ import gzip
 import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -17,7 +18,7 @@ from transcript_utils import clean_asr_text, is_noise_text, normalize_for_dedupe
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
+DEFAULT_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 
 PROTOCOL_VERSION = 0b0001
 DEFAULT_HEADER_SIZE = 0b0001
@@ -53,6 +54,12 @@ class DoubaoASRConfig:
     sample_rate: int = 16000
     bits: int = 16
     channel: int = 1
+    end_window_ms: int = 1200
+    enable_second_pass: bool = True
+    enable_lid: bool = True
+    enable_ddc: bool = True
+    hotwords: tuple[str, ...] = ()
+    boosting_table_id: str = ""
 
     @property
     def chunk_bytes_per_100ms(self) -> int:
@@ -82,12 +89,37 @@ def load_dotenv(env_path: Optional[Path] = None) -> None:
 def load_config() -> DoubaoASRConfig:
     """Read Doubao ASR settings from .env and validate the required fields."""
     load_dotenv()
+
+    def env_bool(name: str, default: bool) -> bool:
+        value = os.getenv(name, "").strip().lower()
+        if not value:
+            return default
+        return value not in {"0", "false", "no", "off"}
+
+    hotwords = tuple(
+        dict.fromkeys(
+            word.strip()
+            for word in re.split(r"[,，;；\n]+", os.getenv("DOUBAO_HOTWORDS", ""))
+            if word.strip()
+        )
+    )[:50]
+    try:
+        end_window_ms = int(os.getenv("DOUBAO_END_WINDOW_MS", "1200"))
+    except ValueError:
+        end_window_ms = 1200
+
     config = DoubaoASRConfig(
         api_key=os.getenv("DOUBAO_API_KEY", "").strip(),
         app_key=os.getenv("DOUBAO_APP_KEY", "").strip(),
         access_key=os.getenv("DOUBAO_ACCESS_KEY", "").strip(),
         resource_id=os.getenv("DOUBAO_RESOURCE_ID", "").strip(),
         ws_url=os.getenv("DOUBAO_WS_URL", "").strip() or DEFAULT_WS_URL,
+        end_window_ms=max(800, min(end_window_ms, 5000)),
+        enable_second_pass=env_bool("DOUBAO_ENABLE_SECOND_PASS", True),
+        enable_lid=env_bool("DOUBAO_ENABLE_LID", True),
+        enable_ddc=env_bool("DOUBAO_ENABLE_DDC", True),
+        hotwords=hotwords,
+        boosting_table_id=os.getenv("DOUBAO_BOOSTING_TABLE_ID", "").strip(),
     )
 
     missing = []
@@ -219,6 +251,26 @@ def parse_response(data: bytes) -> dict:
 
 def build_start_payload(config: DoubaoASRConfig, uid: str) -> dict:
     """Create the ASR session config; raw PCM from microphone/file is sent later."""
+    request = {
+        "model_name": "bigmodel",
+        "enable_punc": True,
+        "enable_itn": True,
+        "enable_ddc": config.enable_ddc,
+        "enable_nonstream": config.enable_second_pass,
+        "enable_lid": config.enable_lid,
+        "show_utterances": True,
+        "result_type": "single",
+        "end_window_size": config.end_window_ms,
+    }
+    corpus = {}
+    if config.boosting_table_id:
+        corpus["boosting_table_id"] = config.boosting_table_id
+    if config.hotwords:
+        context = {"hotwords": [{"word": word} for word in config.hotwords]}
+        corpus["context"] = json.dumps(context, ensure_ascii=False)
+    if corpus:
+        request["corpus"] = corpus
+
     return {
         "user": {"uid": uid},
         "audio": {
@@ -229,12 +281,7 @@ def build_start_payload(config: DoubaoASRConfig, uid: str) -> dict:
             "channel": config.channel,
             "codec": "raw",
         },
-        "request": {
-            "model_name": "bigmodel",
-            "enable_punc": True,
-            "enable_itn": True,
-            "show_utterances": True,
-        },
+        "request": request,
     }
 
 
@@ -256,6 +303,23 @@ def extract_text(payload: object) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def extract_latest_utterance(payload: object) -> tuple[str, bool] | None:
+    """Return the latest server utterance and whether the second pass finalized it."""
+    if not isinstance(payload, dict):
+        return None
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    utterances = result.get("utterances") if isinstance(result, dict) else None
+    if not isinstance(utterances, list):
+        return None
+    for item in reversed(utterances):
+        if not isinstance(item, dict):
+            continue
+        text = clean_asr_text(str(item.get("text", "")))
+        if text:
+            return text, bool(item.get("definite", False))
+    return None
 
 
 class TextDeltaTracker:
